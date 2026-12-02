@@ -33,10 +33,11 @@ def circle(d, cx, cy, r, **kw):
 
 # ---------------------------------------------------------------- background
 def make_background():
-    # vertical warm gradient: peach top -> cream mid -> soft rose bottom
-    top = (255, 214, 170)
-    mid = (255, 236, 205)
-    bot = (250, 205, 190)
+    # dusky teal garden gradient: clearly darker than the cream fur so the
+    # kitten silhouette reads at any size (cream on beige vanished before)
+    top = (74, 116, 138)
+    mid = (118, 158, 162)
+    bot = (64, 84, 102)
     img = Image.new("RGB", (W, H), mid)
     d = ImageDraw.Draw(img)
     for y in range(H):
@@ -47,12 +48,13 @@ def make_background():
             c = lerp(mid, bot, (t - 0.55) / 0.45)
         d.line([(0, y), (W, y)], fill=c)
 
-    # golden glow upper left
+    # warm halo behind the kitten: separates cream fur from the teal ground
     glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     gd = ImageDraw.Draw(glow)
-    circle(gd, 300, 220, 420, fill=(255, 225, 150, 110))
-    circle(gd, 760, 180, 300, fill=(255, 200, 170, 60))
-    glow = glow.filter(ImageFilter.GaussianBlur(sc(60)))
+    circle(gd, 512, 470, 360, fill=(255, 214, 150, 150))
+    circle(gd, 300, 220, 300, fill=(255, 225, 150, 70))
+    circle(gd, 760, 180, 240, fill=(255, 200, 170, 50))
+    glow = glow.filter(ImageFilter.GaussianBlur(sc(70)))
     img = Image.alpha_composite(img.convert("RGBA"), glow)
 
     # bokeh
@@ -157,17 +159,70 @@ def draw():
         y = 800 - t * 190
         pts.append((x, y))
     for (x, y) in pts:
+        circle(td, x + 6, y + 8, 28, fill=(40, 55, 70, 90))
+    for (x, y) in pts:
         circle(td, x, y, 27, fill=ginger + (255,))
+    for (x, y) in pts:
+        circle(td, x + 10, y + 5, 15, fill=ginger_dark + (90,))
     for (x, y) in pts[8::9]:
-        circle(td, x, y, 27, outline=ginger_dark + (150,), width=sc(8))
+        td.arc([sc(x - 26), sc(y - 26), sc(x + 26), sc(y + 26)],
+               start=40, end=200, fill=ginger_dark + (140,), width=sc(7))
     circle(td, pts[-1][0], pts[-1][1], 26, fill=cream + (255,))
     circle(td, pts[-3][0], pts[-3][1], 26, fill=cream + (255,))
     img = Image.alpha_composite(img, tail)
     d = ImageDraw.Draw(img)
 
-    # ---- body (small chest above the basket rim)
+    # ---- body: rounded torso with real volume above the basket rim
+    # soft drop silhouette first, so the body lifts off the background
+    body_shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    bsd = ImageDraw.Draw(body_shadow)
+    ellipse(bsd, (512 - 178, 640 - 132 + 14, 512 + 178, 640 + 132 + 14),
+            fill=(40, 55, 70, 120))
+    body_shadow = body_shadow.filter(ImageFilter.GaussianBlur(sc(14)))
+    img = Image.alpha_composite(img, body_shadow)
+    d = ImageDraw.Draw(img)
     fluffy_blob(d, 512, 640, 165, 125, cream)
-    ellipse(d, (440, 600, 585, 720), fill=(255, 250, 238))  # chest bib
+    # graded shading clipped to the torso: side shadows, belly light,
+    # and a cast shadow under the chin where the head overhangs
+    torso_mask = Image.new("L", (W, H), 0)
+    tmd = ImageDraw.Draw(torso_mask)
+    ellipse(tmd, (512 - 165, 640 - 125, 512 + 165, 640 + 125), fill=255)
+    tshade = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    tsd = ImageDraw.Draw(tshade)
+    ellipse(tsd, (512 + 70, 640 - 60, 512 + 200, 640 + 140),
+            fill=(226, 176, 132, 130))  # right side shadow
+    ellipse(tsd, (512 - 200, 640 - 40, 512 - 80, 640 + 140),
+            fill=(232, 190, 148, 100))  # left side shadow
+    ellipse(tsd, (512 - 90, 640 - 140, 512 + 90, 640 - 30),
+            fill=(205, 155, 115, 150))  # under-chin cast shadow
+    ellipse(tsd, (512 - 70, 640 + 10, 512 + 70, 640 + 120),
+            fill=(255, 255, 255, 90))  # belly highlight
+    tshade = tshade.filter(ImageFilter.GaussianBlur(sc(16)))
+    tclip = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    tclip.paste(tshade, (0, 0), torso_mask)
+    img = Image.alpha_composite(img, tclip)
+    d = ImageDraw.Draw(img)
+    # chest bib with structure: a pointed fluffy ruff, not a plain blob
+    d.polygon([(sc(452), sc(592)), (sc(572), sc(592)), (sc(560), sc(640)),
+               (sc(540), sc(622)), (sc(524), sc(668)), (sc(512), sc(640)),
+               (sc(498), sc(672)), (sc(484), sc(622)), (sc(464), sc(640))],
+              fill=(255, 248, 230))
+    # two front legs standing in the basket, with a shaded gap between them
+    for lx in (462, 534):
+        ellipse(d, (lx - 4, 636, lx + 56, 726), fill=cream_shadow)
+        ellipse(d, (lx, 632, lx + 52, 722), fill=cream)
+        ellipse(d, (lx + 34, 650, lx + 54, 716), fill=(246, 214, 180))
+    d.line([(sc(516), sc(650)), (sc(516), sc(712))],
+           fill=(222, 182, 142), width=sc(5))
+    # ginger patch on the left shoulder for pattern interest
+    patch2 = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    p2d = ImageDraw.Draw(patch2)
+    ellipse(p2d, (512 - 175, 640 - 90, 512 - 60, 640 + 30), fill=ginger + (130,))
+    patch2 = patch2.filter(ImageFilter.GaussianBlur(sc(14)))
+    pclip = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    pclip.paste(patch2, (0, 0), torso_mask)
+    img = Image.alpha_composite(img, pclip)
+    d = ImageDraw.Draw(img)
 
     # ---- head
     hx, hy = 500, 425
@@ -189,6 +244,14 @@ def draw():
     d.line([(sc(330), sc(182)), (sc(322), sc(160))], fill=ginger_dark, width=sc(4))
     d.line([(sc(670), sc(182)), (sc(678), sc(160))], fill=ginger_dark, width=sc(4))
 
+    # head drop silhouette: a soft dark offset lifts the face off the halo
+    head_shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    hsd = ImageDraw.Draw(head_shadow)
+    ellipse(hsd, (hx - 222, hy - 172 + 16, hx + 222, hy + 192 + 16),
+            fill=(40, 55, 70, 110))
+    head_shadow = head_shadow.filter(ImageFilter.GaussianBlur(sc(14)))
+    img = Image.alpha_composite(img, head_shadow)
+    d = ImageDraw.Draw(img)
     fluffy_blob(d, hx, hy, 212, 182, cream, n=48)
     # ginger patches, softened then clipped to the head
     patch = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -204,7 +267,9 @@ def draw():
     # soft shading: warm shadow lower right, light upper left
     shade = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     shd = ImageDraw.Draw(shade)
-    ellipse(shd, (hx + 60, hy + 40, hx + 230, hy + 200), fill=(240, 190, 150, 70))
+    ellipse(shd, (hx + 60, hy + 40, hx + 230, hy + 200), fill=(238, 182, 138, 120))
+    ellipse(shd, (hx - 230, hy + 60, hx - 120, hy + 200), fill=(238, 188, 146, 90))
+    ellipse(shd, (hx - 110, hy + 120, hx + 110, hy + 205), fill=(228, 172, 128, 110))
     ellipse(shd, (hx - 220, hy - 200, hx - 40, hy - 40), fill=(255, 255, 255, 60))
     shade = shade.filter(ImageFilter.GaussianBlur(sc(24)))
     clipped = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -235,10 +300,40 @@ def draw():
     weave_clipped = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     weave_clipped.paste(weave, (0, 0), basket_mask)
     img = Image.alpha_composite(img, weave_clipped)
+    # basket volume: darker base, side falloff, warm centre light
+    bshade = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    bsh = ImageDraw.Draw(bshade)
+    ellipse(bsh, (252, 830, 778, 930), fill=(110, 64, 38, 110))
+    ellipse(bsh, (252, 700, 340, 900), fill=(120, 72, 44, 80))
+    ellipse(bsh, (690, 700, 778, 900), fill=(120, 72, 44, 80))
+    ellipse(bsh, (420, 730, 620, 830), fill=(255, 220, 170, 50))
+    bshade = bshade.filter(ImageFilter.GaussianBlur(sc(18)))
+    bclip = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    bclip.paste(bshade, (0, 0), basket_mask)
+    img = Image.alpha_composite(img, bclip)
     d = ImageDraw.Draw(img)
     # rim
     ellipse(d, (240, 680, 790, 740), fill=basket_light)
     ellipse(d, (262, 690, 768, 730), fill=(246, 214, 178))
+    # contact shadow: the kitten's weight presses into the rim opening
+    contact = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    cd = ImageDraw.Draw(contact)
+    ellipse(cd, (360, 688, 664, 732), fill=(120, 74, 48, 130))
+    ellipse(cd, (252, 724, 778, 756), fill=(110, 66, 42, 70))
+    contact = contact.filter(ImageFilter.GaussianBlur(sc(8)))
+    img = Image.alpha_composite(img, contact)
+    d = ImageDraw.Draw(img)
+    # front paws resting ON the rim: short legs ending in rounded paws
+    for lx in (466, 530):
+        ellipse(d, (lx - 2, 648, lx + 54, 706), fill=cream_shadow)
+        ellipse(d, (lx, 644, lx + 52, 702), fill=cream)
+        ellipse(d, (lx + 32, 660, lx + 52, 700), fill=(246, 214, 180))
+        # paw resting on the rim edge, merged into the leg (no sole outline)
+        ellipse(d, (lx - 6, 684, lx + 58, 718), fill=cream)
+        ellipse(d, (lx + 30, 690, lx + 58, 716), fill=(246, 214, 180))
+        for dx in (12, 26, 40):
+            d.line([(sc(lx + dx), sc(702)), (sc(lx + dx), sc(713))],
+                   fill=(222, 182, 142), width=sc(3))
     # pink blanket draped over the front-left rim
     d.polygon([(sc(268), sc(706)), (sc(430), sc(706)), (sc(420), sc(812)),
                (sc(280), sc(812))], fill=(250, 183, 195))
@@ -248,12 +343,15 @@ def draw():
     d.line([(sc(282), sc(778)), (sc(422), sc(778))], fill=(238, 150, 168), width=sc(5))
     heart(d, 350, 758, 13, (255, 240, 244))
 
-    # resting paw hanging over the front rim, pads facing the viewer
-    ellipse(d, (462, 706, 546, 806), fill=cream_shadow)
-    ellipse(d, (458, 698, 542, 800), fill=cream, outline=cream_shadow, width=sc(3))
-    ellipse(d, (480, 744, 520, 778), fill=pink)
-    for dx in (-22, 0, 22):
-        circle(d, 500 + dx, 736, 9, fill=pink)
+    # a hind paw draped over the front-right rim, leg stub first so the
+    # paw connects to the body instead of floating on the basket
+    ellipse(d, (622, 690, 670, 740), fill=cream_shadow)
+    ellipse(d, (618, 684, 666, 734), fill=cream)
+    ellipse(d, (612, 724, 672, 796), fill=cream_shadow)
+    ellipse(d, (608, 716, 668, 788), fill=cream)
+    ellipse(d, (626, 746, 652, 770), fill=pink)
+    for dx in (-15, 0, 15):
+        circle(d, 638 + dx, 738, 7, fill=pink)
 
     # forehead stripes (short, soft, only on the ginger cap)
     for dx, ln in [(-120, 34), (-78, 42), (-36, 46)]:
@@ -302,8 +400,7 @@ def draw():
     # mouth: tiny o with tongue
     ellipse(d, (hx - 17, hy + 88, hx + 17, hy + 122), fill=(140, 70, 70))
     ellipse(d, (hx - 12, hy + 104, hx + 12, hy + 122), fill=pink)
-    # chin fluff
-    circle(d, hx, hy + 150, 34, fill=cream)
+    # chin stays smooth; the lower-face shading already suggests the tuft
 
     # whiskers
     for side in (-1, 1):
@@ -317,21 +414,49 @@ def draw():
             d.line([(sc(x0), sc(y0 + 2)), (sc(x1), sc(y1 + 2))],
                    fill=(220, 190, 170), width=sc(2))
 
-    # fur texture: edge only, faint
-    img = fur_strokes(img, hx, hy, 212, 182, cream_shadow, 80, length=12)
-    img = fur_strokes(img, hx, hy - 60, 200, 120, ginger_dark, 36, length=10,
+    # fur texture: directional strokes on cheeks, chin, chest and torso
+    img = fur_strokes(img, hx, hy, 212, 182, (226, 182, 140), 150, length=15)
+    img = fur_strokes(img, hx, hy - 60, 200, 120, ginger_dark, 48, length=11,
                       arc=(math.pi * 1.05, math.pi * 1.95))
+    img = fur_strokes(img, hx, hy + 120, 150, 70, (226, 182, 140), 60, length=13,
+                      arc=(math.pi * 0.1, math.pi * 0.9))
+    img = fur_strokes(img, 512, 640, 165, 125, (226, 182, 140), 120, length=14)
+    img = fur_strokes(img, 512, 640, 120, 90, (255, 255, 255), 50, length=11)
     d = ImageDraw.Draw(img)
 
     # ---- raised paw reaching for the butterfly (drawn last, in front)
     # tapered arm: overlapping circles along a gentle curve
+    # arm shadow silhouette first so the raised arm lifts off the halo
+    arm_shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    asd = ImageDraw.Draw(arm_shadow)
+    for i in range(21):
+        t = i / 20
+        ax = 648 + t * 92 + math.sin(t * math.pi) * 14
+        ay = 645 - t * 225
+        circle(asd, ax + 8, ay + 10, 36 - t * 6, fill=(40, 55, 70, 100))
+    arm_shadow = arm_shadow.filter(ImageFilter.GaussianBlur(sc(8)))
+    img = Image.alpha_composite(img, arm_shadow)
+    d = ImageDraw.Draw(img)
     for i in range(21):
         t = i / 20
         ax = 648 + t * 92 + math.sin(t * math.pi) * 14
         ay = 645 - t * 225
         ar = 34 - t * 6
         circle(d, ax, ay, ar, fill=cream)
-    # arm stays clean cream
+    # shaded underside of the arm plus a ginger patch near the shoulder
+    for i in range(21):
+        t = i / 20
+        ax = 648 + t * 92 + math.sin(t * math.pi) * 14
+        ay = 645 - t * 225
+        ar = 34 - t * 6
+        circle(d, ax + ar * 0.45, ay + 4, ar * 0.55, fill=(246, 214, 180))
+    # soft ginger shoulder blend, low alpha so it reads as fur pattern
+    shoulder = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    sh2 = ImageDraw.Draw(shoulder)
+    ellipse(sh2, (640, 600, 700, 660), fill=ginger + (110,))
+    shoulder = shoulder.filter(ImageFilter.GaussianBlur(sc(10)))
+    img = Image.alpha_composite(img, shoulder)
+    d = ImageDraw.Draw(img)
     # paw with pads facing the viewer
     circle(d, 744, 398, 37, fill=cream)
     ellipse(d, (724, 384, 764, 416), fill=pink)
