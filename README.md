@@ -6,4 +6,4 @@
 
 A cream-and-ginger kitten sits in a woven basket in warm golden-hour light, one paw raised toward a small pink butterfly. Its big glossy teal eyes gaze up in wonder, mouth open in a tiny "o", with a pink bow on one ear, a soft blanket draped over the basket rim, a ball of pink yarn beside it, and its striped tail curling up behind the basket.
 
-`main.py` draws the whole scene with Pillow at 2x supersample and writes a deterministic 1024x1024 PNG to `/output/entry.png`.
+`main.py` draws the whole scene with a hand-rolled rasterizer built only on the Python standard library (bytearray framebuffer, scanline shapes, manual PNG encoder), renders at 2x supersample, and writes a deterministic 1024x1024 PNG to `/output/entry.png`.

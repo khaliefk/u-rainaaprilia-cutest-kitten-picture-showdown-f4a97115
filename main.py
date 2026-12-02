@@ -1,556 +1,583 @@
 #!/usr/bin/env python3
-"""Cutest kitten: a cream tabby in a basket reaching for a butterfly.
-Drawn entirely with Pillow at 2x supersample, downscaled to 1024x1024.
-Deterministic: fixed seed, no network, no fonts needed.
+"""Cutest kitten in a basket, drawn with a hand-rolled stdlib rasterizer.
+
+No third-party packages: pixels live in a bytearray, shapes are scanline
+filled, the scene is rendered at 2x and box-downscaled to 1024x1024, and
+the PNG is encoded manually with zlib + struct. Deterministic output.
 """
+
+import binascii
 import math
 import os
 import random
+import struct
+import zlib
 
-from PIL import Image, ImageDraw, ImageFilter
-
-S = 2  # supersample factor
+S = 2                      # supersample factor
 W = 1024 * S
 H = 1024 * S
-random.seed(20261202)
-
-
-def sc(v):
-    return v * S
-
-
-def lerp(a, b, t):
-    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
-
-
-def ellipse(d, box, **kw):
-    d.ellipse([sc(box[0]), sc(box[1]), sc(box[2]), sc(box[3])], **kw)
-
-
-def circle(d, cx, cy, r, **kw):
-    ellipse(d, (cx - r, cy - r, cx + r, cy + r), **kw)
-
-
-# ---------------------------------------------------------------- background
-def make_background():
-    # dusky teal garden gradient: clearly darker than the cream fur so the
-    # kitten silhouette reads at any size (cream on beige vanished before)
-    top = (74, 116, 138)
-    mid = (118, 158, 162)
-    bot = (64, 84, 102)
-    img = Image.new("RGB", (W, H), mid)
-    d = ImageDraw.Draw(img)
-    for y in range(H):
-        t = y / H
-        if t < 0.55:
-            c = lerp(top, mid, t / 0.55)
-        else:
-            c = lerp(mid, bot, (t - 0.55) / 0.45)
-        d.line([(0, y), (W, y)], fill=c)
-
-    # warm halo behind the kitten: separates cream fur from the teal ground
-    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow)
-    circle(gd, 512, 470, 360, fill=(255, 214, 150, 150))
-    circle(gd, 300, 220, 300, fill=(255, 225, 150, 70))
-    circle(gd, 760, 180, 240, fill=(255, 200, 170, 50))
-    glow = glow.filter(ImageFilter.GaussianBlur(sc(70)))
-    img = Image.alpha_composite(img.convert("RGBA"), glow)
-
-    # bokeh
-    bokeh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    bd = ImageDraw.Draw(bokeh)
-    for _ in range(46):
-        x = random.uniform(20, 1004)
-        y = random.uniform(20, 720)
-        r = random.uniform(10, 54)
-        a = random.randint(14, 48)
-        warm = random.choice([(255, 255, 255), (255, 230, 180), (255, 205, 190)])
-        circle(bd, x, y, r, fill=warm + (a,))
-    bokeh = bokeh.filter(ImageFilter.GaussianBlur(sc(11)))
-    img = Image.alpha_composite(img, bokeh)
-    return img
+buf = bytearray(W * H * 3)
+rng = random.Random(20261202)
 
 
 # ---------------------------------------------------------------- helpers
-def fluffy_blob(draw, cx, cy, rx, ry, color, n=72, jitter=4):
-    """Ellipse with a gentle fluffy edge: small overlapping circles."""
-    ellipse(draw, (cx - rx, cy - ry, cx + rx, cy + ry), fill=color)
-    for i in range(n):
-        ang = 2 * math.pi * i / n
-        rr = random.uniform(0.97, 1.0)
-        x = cx + math.cos(ang) * rx * rr
-        y = cy + math.sin(ang) * ry * rr
-        r = (rx + ry) / 2 * random.uniform(0.03, 0.055)
-        x += random.uniform(-jitter, jitter) * 0.3
-        y += random.uniform(-jitter, jitter) * 0.3
-        circle(draw, x, y, r, fill=color)
+
+def _clamp255(v):
+    return 0 if v < 0 else 255 if v > 255 else int(v)
 
 
-def fur_strokes(base, cx, cy, rx, ry, color, count, length=16, arc=None):
-    """Short soft strokes following the blob edge, for fur texture."""
-    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    for _ in range(count):
-        ang = random.uniform(0, 2 * math.pi)
-        if arc is not None:
-            ang = random.uniform(arc[0], arc[1])
-        rr = random.uniform(0.80, 0.99)
-        x = cx + math.cos(ang) * rx * rr
-        y = cy + math.sin(ang) * ry * rr
-        dx = math.cos(ang) * length * random.uniform(0.6, 1.3)
-        dy = math.sin(ang) * length * random.uniform(0.6, 1.3) + 3
-        a = random.randint(16, 42)
-        d.line([(sc(x), sc(y)), (sc(x + dx), sc(y + dy))],
-               fill=color + (a,), width=max(1, sc(3)))
-    layer = layer.filter(ImageFilter.GaussianBlur(sc(1)))
-    return Image.alpha_composite(base, layer)
+def mix(c1, c2, t):
+    return (c1[0] + (c2[0] - c1[0]) * t,
+            c1[1] + (c2[1] - c1[1]) * t,
+            c1[2] + (c2[2] - c1[2]) * t)
 
 
-def heart(draw, cx, cy, s, color):
-    # two lobes + triangle
-    circle(draw, cx - s * 0.42, cy - s * 0.18, s * 0.46, fill=color)
-    circle(draw, cx + s * 0.42, cy - s * 0.18, s * 0.46, fill=color)
-    draw.polygon([(sc(cx - s * 0.86), sc(cy - s * 0.05)),
-                  (sc(cx + s * 0.86), sc(cy - s * 0.05)),
-                  (sc(cx), sc(cy + s * 0.95))], fill=color)
+def hspan(y, x0, x1, color, alpha=255):
+    """Fill one horizontal run on row y (supersampled coords)."""
+    if y < 0 or y >= H:
+        return
+    if x0 < 0:
+        x0 = 0
+    if x1 >= W:
+        x1 = W - 1
+    if x1 < x0:
+        return
+    r, g, b = _clamp255(color[0]), _clamp255(color[1]), _clamp255(color[2])
+    i = (y * W + x0) * 3
+    n = x1 - x0 + 1
+    if alpha >= 255:
+        buf[i:i + n * 3] = bytes((r, g, b)) * n
+    elif alpha > 0:
+        a = alpha / 255.0
+        ia = 1.0 - a
+        for k in range(i, i + n * 3, 3):
+            buf[k] = int(buf[k] * ia + r * a)
+            buf[k + 1] = int(buf[k + 1] * ia + g * a)
+            buf[k + 2] = int(buf[k + 2] * ia + b * a)
 
 
-def sparkle(draw, cx, cy, s, color):
-    draw.polygon([(sc(cx), sc(cy - s)), (sc(cx + s * 0.22), sc(cy - s * 0.22)),
-                  (sc(cx + s), sc(cy)), (sc(cx + s * 0.22), sc(cy + s * 0.22)),
-                  (sc(cx), sc(cy + s)), (sc(cx - s * 0.22), sc(cy + s * 0.22)),
-                  (sc(cx - s), sc(cy)), (sc(cx - s * 0.22), sc(cy - s * 0.22))],
-                 fill=color)
+def _row_span(cx, cy, rx, ry, y):
+    """x-range of ellipse (cx,cy,rx,ry) on row y, or None."""
+    dy = (y - cy) / ry
+    if dy < -1.0 or dy > 1.0:
+        return None
+    dx = rx * math.sqrt(1.0 - dy * dy)
+    return int(math.ceil(cx - dx)), int(math.floor(cx + dx))
+
+
+def ellipse(cx, cy, rx, ry, color, alpha=255, clip=None, grad=None):
+    """Filled ellipse in 1024-space. grad=(top_color, bottom_color)."""
+    cx, cy, rx, ry = cx * S, cy * S, rx * S, ry * S
+    y0 = int(math.floor(cy - ry))
+    y1 = int(math.ceil(cy + ry))
+    for y in range(y0, y1 + 1):
+        span = _row_span(cx, cy, rx, ry, y)
+        if span is None:
+            continue
+        x0, x1 = span
+        if clip is not None:
+            cs = _row_span(clip[0] * S, clip[1] * S, clip[2] * S, clip[3] * S, y)
+            if cs is None:
+                continue
+            x0 = max(x0, cs[0])
+            x1 = min(x1, cs[1])
+            if x1 < x0:
+                continue
+        col = color
+        if grad is not None:
+            t = (y - (cy - ry)) / (2.0 * ry)
+            col = mix(grad[0], grad[1], t)
+        hspan(y, x0, x1, col, alpha)
+
+
+def soft_ellipse(cx, cy, rx, ry, color, amax, power=1.6):
+    """Ellipse whose alpha falls off toward the rim (glows, shadows)."""
+    cx, cy, rx, ry = cx * S, cy * S, rx * S, ry * S
+    y0 = max(0, int(math.floor(cy - ry)))
+    y1 = min(H - 1, int(math.ceil(cy + ry)))
+    r, g, b = color
+    for y in range(y0, y1 + 1):
+        span = _row_span(cx, cy, rx, ry, y)
+        if span is None:
+            continue
+        dy2 = ((y - cy) / ry) ** 2
+        base = y * W * 3
+        for x in range(span[0], span[1] + 1):
+            if x < 0 or x >= W:
+                continue
+            d2 = ((x - cx) / rx) ** 2 + dy2
+            if d2 >= 1.0:
+                continue
+            a = amax * (1.0 - d2) ** power
+            if a < 1.0:
+                continue
+            af = a / 255.0
+            ia = 1.0 - af
+            i = base + x * 3
+            buf[i] = int(buf[i] * ia + r * af)
+            buf[i + 1] = int(buf[i + 1] * ia + g * af)
+            buf[i + 2] = int(buf[i + 2] * ia + b * af)
+
+
+def polygon(points, color, alpha=255):
+    """Scanline even-odd polygon fill (1024-space points)."""
+    pts = [(x * S, y * S) for x, y in points]
+    ys = [p[1] for p in pts]
+    y0 = int(math.floor(min(ys)))
+    y1 = int(math.ceil(max(ys)))
+    n = len(pts)
+    for y in range(y0, y1 + 1):
+        yc = y + 0.5
+        xs = []
+        for i in range(n):
+            x1, yy1 = pts[i]
+            x2, yy2 = pts[(i + 1) % n]
+            if (yy1 <= yc < yy2) or (yy2 <= yc < yy1):
+                xs.append(x1 + (yc - yy1) * (x2 - x1) / (yy2 - yy1))
+        xs.sort()
+        for i in range(0, len(xs) - 1, 2):
+            hspan(y, int(math.ceil(xs[i])), int(math.floor(xs[i + 1])), color, alpha)
+
+
+def capsule(x1, y1, x2, y2, r, color, alpha=255):
+    """Thick line segment: stamp circles along it."""
+    dist = math.hypot(x2 - x1, y2 - y1)
+    steps = max(1, int(dist / max(1.0, r * 0.35)))
+    for i in range(steps + 1):
+        t = i / steps
+        ellipse(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, r, r, color, alpha)
+
+
+def polyline(points, r, color, alpha=255):
+    for i in range(len(points) - 1):
+        capsule(points[i][0], points[i][1], points[i + 1][0], points[i + 1][1],
+                r, color, alpha)
+
+
+def arc(cx, cy, rx, ry, a0, a1, r, color, alpha=255):
+    steps = max(4, int(abs(a1 - a0) * max(rx, ry) / 3.0))
+    pts = []
+    for i in range(steps + 1):
+        a = a0 + (a1 - a0) * i / steps
+        pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+    polyline(pts, r, color, alpha)
+
+
+def heart(cx, cy, size, color, alpha=255):
+    pts = []
+    for i in range(40):
+        t = 2.0 * math.pi * i / 40.0
+        x = 16.0 * math.sin(t) ** 3
+        y = (13.0 * math.cos(t) - 5.0 * math.cos(2 * t)
+             - 2.0 * math.cos(3 * t) - math.cos(4 * t))
+        pts.append((cx + x * size / 16.0, cy - y * size / 16.0))
+    polygon(pts, color, alpha)
+
+
+def sparkle(cx, cy, r, color, alpha=255):
+    pts = []
+    for i in range(8):
+        ang = math.pi * i / 4.0
+        rad = r if i % 2 == 0 else r * 0.20
+        pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
+    polygon(pts, color, alpha)
+
+
+def box_blur_region(x0, y0, x1, y1, radius):
+    """Separable sliding-window box blur over a region (1024-space)."""
+    x0, y0, x1, y1 = x0 * S, y0 * S, x1 * S, y1 * S
+    x0 = max(0, x0)
+    y0 = max(0, y0)
+    x1 = min(W - 1, x1)
+    y1 = min(H - 1, y1)
+    rad = max(1, radius * S)
+    win = 2 * rad + 1
+    tmp = bytearray(buf)
+    # horizontal pass
+    for y in range(y0, y1 + 1):
+        base = y * W * 3
+        sr = sg = sb = 0
+        for x in range(x0 - rad, x0 + rad + 1):
+            xx = min(x1, max(x0, x))
+            i = base + xx * 3
+            sr += buf[i]
+            sg += buf[i + 1]
+            sb += buf[i + 2]
+        for x in range(x0, x1 + 1):
+            i = base + x * 3
+            tmp[i] = sr // win
+            tmp[i + 1] = sg // win
+            tmp[i + 2] = sb // win
+            xo = min(x1, max(x0, x - rad))
+            xn = min(x1, max(x0, x + rad + 1))
+            io = base + xo * 3
+            inew = base + xn * 3
+            sr += buf[inew] - buf[io]
+            sg += buf[inew + 1] - buf[io + 1]
+            sb += buf[inew + 2] - buf[io + 2]
+    # vertical pass
+    for x in range(x0, x1 + 1):
+        sr = sg = sb = 0
+        for y in range(y0 - rad, y0 + rad + 1):
+            yy = min(y1, max(y0, y))
+            i = (yy * W + x) * 3
+            sr += tmp[i]
+            sg += tmp[i + 1]
+            sb += tmp[i + 2]
+        for y in range(y0, y1 + 1):
+            i = (y * W + x) * 3
+            buf[i] = sr // win
+            buf[i + 1] = sg // win
+            buf[i + 2] = sb // win
+            yo = min(y1, max(y0, y - rad))
+            yn = min(y1, max(y0, y + rad + 1))
+            io = (yo * W + x) * 3
+            inew = (yn * W + x) * 3
+            sr += tmp[inew] - tmp[io]
+            sg += tmp[inew + 1] - tmp[io + 1]
+            sb += tmp[inew + 2] - tmp[io + 2]
+
+
+def vgradient(top, mid, bottom):
+    """Three-stop vertical gradient over the whole canvas."""
+    for y in range(H):
+        t = y / (H - 1)
+        col = mix(top, mid, t * 2.0) if t < 0.5 else mix(mid, bottom, (t - 0.5) * 2.0)
+        hspan(y, 0, W - 1, col)
+
+
+# ---------------------------------------------------------------- palette
+
+CREAM_HI = (253, 246, 231)
+CREAM = (247, 236, 217)
+CREAM_LO = (238, 216, 182)
+GINGER = (237, 165, 92)
+GINGER_DK = (201, 122, 54)
+PINK = (242, 125, 155)
+PINK_SOFT = (246, 168, 189)
+PINK_DEEP = (233, 122, 151)
+BASKET = (176, 122, 69)
+BASKET_DK = (140, 92, 47)
+BASKET_LT = (205, 155, 96)
+INK = (42, 26, 18)
+TEAL_IRIS = (63, 125, 107)
 
 
 # ---------------------------------------------------------------- scene
-def draw():
-    img = make_background()
-    d = ImageDraw.Draw(img)
 
-    cream = (255, 243, 222)
-    cream_shadow = (246, 214, 180)
-    ginger = (244, 165, 92)
-    ginger_dark = (222, 128, 62)
-    pink = (255, 158, 170)
-    pink_deep = (244, 114, 140)
-    brown = (92, 58, 40)
+def background():
+    vgradient((111, 143, 140), (84, 117, 120), (36, 52, 62))
+    # warm glow behind the kitten
+    soft_ellipse(505, 430, 430, 400, (240, 224, 178), 120, power=1.4)
+    soft_ellipse(505, 430, 250, 230, (250, 238, 200), 90, power=1.4)
+    # bokeh
+    spots = [(120, 180, 55), (210, 420, 70), (90, 640, 48), (880, 150, 60),
+             (930, 430, 75), (860, 700, 52), (640, 90, 40), (330, 80, 36),
+             (150, 830, 42), (920, 830, 46)]
+    for x, y, r in spots:
+        soft_ellipse(x, y, r, r, (215, 232, 222), 42, power=1.2)
+    # ground shadow, softened with a real box blur
+    ellipse(515, 892, 335, 52, (16, 26, 32), alpha=150)
+    box_blur_region(150, 820, 880, 960, 7)
 
-    # ---- cushion / blanket base
-    shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(shadow)
-    ellipse(sd, (190, 800, 840, 920), fill=(160, 90, 70, 90))
-    shadow = shadow.filter(ImageFilter.GaussianBlur(sc(18)))
-    img = Image.alpha_composite(img, shadow)
-    d = ImageDraw.Draw(img)
 
-    basket = (201, 136, 90)
-    basket_dark = (170, 108, 68)
-    basket_light = (226, 168, 116)
-
-    # ---- tail curling up behind the basket, right side
-    tail = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    td = ImageDraw.Draw(tail)
+def tail():
+    # curving up behind the basket on the right
     pts = []
-    for i in range(41):
-        t = i / 40
-        x = 745 + math.sin(t * 2.4) * 55 + t * 95
-        y = 800 - t * 190
+    for i in range(21):
+        t = i / 20.0
+        x = (1 - t) ** 2 * 745 + 2 * (1 - t) * t * 905 + t * t * 880
+        y = (1 - t) ** 2 * 815 + 2 * (1 - t) * t * 745 + t * t * 598
         pts.append((x, y))
-    for (x, y) in pts:
-        circle(td, x + 6, y + 8, 28, fill=(40, 55, 70, 90))
-    for (x, y) in pts:
-        circle(td, x, y, 27, fill=ginger + (255,))
-    for (x, y) in pts:
-        circle(td, x + 10, y + 5, 15, fill=ginger_dark + (90,))
-    for (x, y) in pts[8::9]:
-        td.arc([sc(x - 26), sc(y - 26), sc(x + 26), sc(y + 26)],
-               start=40, end=200, fill=ginger_dark + (140,), width=sc(7))
-    circle(td, pts[-1][0], pts[-1][1], 26, fill=cream + (255,))
-    circle(td, pts[-3][0], pts[-3][1], 26, fill=cream + (255,))
-    img = Image.alpha_composite(img, tail)
-    d = ImageDraw.Draw(img)
+    polyline(pts, 25, (60, 74, 76), alpha=90)          # soft edge shade
+    polyline(pts, 23, GINGER)
+    # stripes across the tail
+    for t in (0.22, 0.42, 0.62, 0.80):
+        i = int(t * 20)
+        x, y = pts[i]
+        capsule(x - 16, y + 8, x + 14, y - 10, 5, GINGER_DK, alpha=170)
+    ellipse(880, 598, 24, 24, CREAM_HI)               # cream tip
+    ellipse(872, 590, 10, 10, (255, 252, 244))
 
-    # ---- body: rounded torso with real volume above the basket rim
-    # soft drop silhouette first, so the body lifts off the background
-    body_shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    bsd = ImageDraw.Draw(body_shadow)
-    ellipse(bsd, (512 - 178, 640 - 132 + 14, 512 + 178, 640 + 132 + 14),
-            fill=(40, 55, 70, 120))
-    body_shadow = body_shadow.filter(ImageFilter.GaussianBlur(sc(14)))
-    img = Image.alpha_composite(img, body_shadow)
-    d = ImageDraw.Draw(img)
-    fluffy_blob(d, 512, 640, 165, 125, cream)
-    # graded shading clipped to the torso: side shadows, belly light,
-    # and a cast shadow under the chin where the head overhangs
-    torso_mask = Image.new("L", (W, H), 0)
-    tmd = ImageDraw.Draw(torso_mask)
-    ellipse(tmd, (512 - 165, 640 - 125, 512 + 165, 640 + 125), fill=255)
-    tshade = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    tsd = ImageDraw.Draw(tshade)
-    ellipse(tsd, (512 + 70, 640 - 60, 512 + 200, 640 + 140),
-            fill=(226, 176, 132, 130))  # right side shadow
-    ellipse(tsd, (512 - 200, 640 - 40, 512 - 80, 640 + 140),
-            fill=(232, 190, 148, 100))  # left side shadow
-    ellipse(tsd, (512 - 90, 640 - 140, 512 + 90, 640 - 30),
-            fill=(205, 155, 115, 150))  # under-chin cast shadow
-    ellipse(tsd, (512 - 70, 640 + 10, 512 + 70, 640 + 120),
-            fill=(255, 255, 255, 90))  # belly highlight
-    tshade = tshade.filter(ImageFilter.GaussianBlur(sc(16)))
-    tclip = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    tclip.paste(tshade, (0, 0), torso_mask)
-    img = Image.alpha_composite(img, tclip)
-    d = ImageDraw.Draw(img)
-    # chest bib with structure: a pointed fluffy ruff, not a plain blob
-    d.polygon([(sc(452), sc(592)), (sc(572), sc(592)), (sc(560), sc(640)),
-               (sc(540), sc(622)), (sc(524), sc(668)), (sc(512), sc(640)),
-               (sc(498), sc(672)), (sc(484), sc(622)), (sc(464), sc(640))],
-              fill=(255, 248, 230))
-    # two front legs standing in the basket, with a shaded gap between them
-    for lx in (462, 534):
-        ellipse(d, (lx - 4, 636, lx + 56, 726), fill=cream_shadow)
-        ellipse(d, (lx, 632, lx + 52, 722), fill=cream)
-        ellipse(d, (lx + 34, 650, lx + 54, 716), fill=(246, 214, 180))
-    d.line([(sc(516), sc(650)), (sc(516), sc(712))],
-           fill=(222, 182, 142), width=sc(5))
-    # ginger patch on the left shoulder for pattern interest
-    patch2 = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    p2d = ImageDraw.Draw(patch2)
-    ellipse(p2d, (512 - 175, 640 - 90, 512 - 60, 640 + 30), fill=ginger + (130,))
-    patch2 = patch2.filter(ImageFilter.GaussianBlur(sc(14)))
-    pclip = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    pclip.paste(patch2, (0, 0), torso_mask)
-    img = Image.alpha_composite(img, pclip)
-    d = ImageDraw.Draw(img)
 
-    # ---- head
-    hx, hy = 500, 425
-    # ears: triangles with a softly cut tip, well above the head line
-    d.polygon([(sc(300), sc(350)), (sc(322), sc(205)), (sc(338), sc(182)),
-               (sc(356), sc(188)), (sc(460), sc(282))], fill=ginger)
-    d.polygon([(sc(700), sc(350)), (sc(678), sc(205)), (sc(662), sc(182)),
-               (sc(644), sc(188)), (sc(540), sc(282))], fill=ginger)
-    d.polygon([(sc(338), sc(326)), (sc(352), sc(232)), (sc(362), sc(220)),
-               (sc(372), sc(226)), (sc(428), sc(292))], fill=pink)
-    d.polygon([(sc(662), sc(326)), (sc(648), sc(232)), (sc(638), sc(220)),
-               (sc(628), sc(226)), (sc(572), sc(292))], fill=pink)
-    # inner-ear white tufts
-    for (tx, flip) in [(368, -1), (632, 1)]:
-        for k in range(3):
-            d.line([(sc(tx), sc(300 - k * 8)), (sc(tx + flip * (16 + k * 6)), sc(262 - k * 14))],
-                   fill=(255, 240, 235), width=sc(4))
-    # ear tip tufts (short)
-    d.line([(sc(330), sc(182)), (sc(322), sc(160))], fill=ginger_dark, width=sc(4))
-    d.line([(sc(670), sc(182)), (sc(678), sc(160))], fill=ginger_dark, width=sc(4))
+def ears():
+    # left ear
+    polygon([(312, 318), (352, 168), (438, 278)], GINGER)
+    polygon([(338, 292), (358, 205), (408, 272)], PINK_SOFT)
+    polygon([(350, 282), (362, 228), (392, 268)], (255, 255, 255), alpha=200)
+    # right ear
+    polygon([(580, 278), (662, 162), (702, 312)], GINGER)
+    polygon([(606, 272), (656, 200), (678, 290)], PINK_SOFT)
+    polygon([(624, 266), (654, 222), (664, 278)], (255, 255, 255), alpha=200)
 
-    # head drop silhouette: a soft dark offset lifts the face off the halo
-    head_shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    hsd = ImageDraw.Draw(head_shadow)
-    ellipse(hsd, (hx - 222, hy - 172 + 16, hx + 222, hy + 192 + 16),
-            fill=(40, 55, 70, 110))
-    head_shadow = head_shadow.filter(ImageFilter.GaussianBlur(sc(14)))
-    img = Image.alpha_composite(img, head_shadow)
-    d = ImageDraw.Draw(img)
-    fluffy_blob(d, hx, hy, 212, 182, cream, n=48)
-    # ginger patches, softened then clipped to the head
-    patch = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    pd = ImageDraw.Draw(patch)
-    ellipse(pd, (hx - 212, hy - 188, hx + 26, hy - 36), fill=ginger + (255,))
-    ellipse(pd, (hx + 118, hy - 184, hx + 212, hy - 78), fill=ginger + (255,))
-    patch = patch.filter(ImageFilter.GaussianBlur(sc(5)))
-    mask = Image.new("L", (W, H), 0)
-    md = ImageDraw.Draw(mask)
-    ellipse(md, (hx - 212, hy - 182, hx + 212, hy + 182), fill=255)
-    img.paste(Image.alpha_composite(img, patch), (0, 0), mask)
-    d = ImageDraw.Draw(img)
-    # soft shading: warm shadow lower right, light upper left
-    shade = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    shd = ImageDraw.Draw(shade)
-    ellipse(shd, (hx + 60, hy + 40, hx + 230, hy + 200), fill=(238, 182, 138, 120))
-    ellipse(shd, (hx - 230, hy + 60, hx - 120, hy + 200), fill=(238, 188, 146, 90))
-    ellipse(shd, (hx - 110, hy + 120, hx + 110, hy + 205), fill=(228, 172, 128, 110))
-    ellipse(shd, (hx - 220, hy - 200, hx - 40, hy - 40), fill=(255, 255, 255, 60))
-    shade = shade.filter(ImageFilter.GaussianBlur(sc(24)))
-    clipped = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    clipped.paste(shade, (0, 0), mask)
-    img = Image.alpha_composite(img, clipped)
-    d = ImageDraw.Draw(img)
-    # cheeks stay smooth: no extra bumps
 
-    # ---- basket front (over the lower body)
-    d.polygon([(sc(252), sc(708)), (sc(778), sc(708)),
-               (sc(738), sc(888)), (sc(292), sc(888))], fill=basket)
-    ellipse(d, (292, 828, 738, 908), fill=basket)
-    # soft weave: staggered short ribs between horizontal bands
-    weave = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    wd2 = ImageDraw.Draw(weave)
-    for row, y in enumerate(range(736, 884, 34)):
-        wd2.line([(sc(264), sc(y)), (sc(766), sc(y))],
-                 fill=basket_dark + (120,), width=sc(6))
-        offset = 22 if row % 2 else 0
-        for x in range(292 + offset, 750, 52):
-            wd2.line([(sc(x), sc(y - 14)), (sc(x - 4), sc(y + 16))],
-                     fill=basket_light + (110,), width=sc(7))
-    basket_mask = Image.new("L", (W, H), 0)
-    bmd = ImageDraw.Draw(basket_mask)
-    bmd.polygon([(sc(252), sc(708)), (sc(778), sc(708)),
-                 (sc(738), sc(888)), (sc(292), sc(888))], fill=255)
-    ellipse(bmd, (292, 828, 738, 908), fill=255)
-    weave_clipped = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    weave_clipped.paste(weave, (0, 0), basket_mask)
-    img = Image.alpha_composite(img, weave_clipped)
-    # basket volume: darker base, side falloff, warm centre light
-    bshade = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    bsh = ImageDraw.Draw(bshade)
-    ellipse(bsh, (252, 830, 778, 930), fill=(110, 64, 38, 110))
-    ellipse(bsh, (252, 700, 340, 900), fill=(120, 72, 44, 80))
-    ellipse(bsh, (690, 700, 778, 900), fill=(120, 72, 44, 80))
-    ellipse(bsh, (420, 730, 620, 830), fill=(255, 220, 170, 50))
-    bshade = bshade.filter(ImageFilter.GaussianBlur(sc(18)))
-    bclip = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    bclip.paste(bshade, (0, 0), basket_mask)
-    img = Image.alpha_composite(img, bclip)
-    d = ImageDraw.Draw(img)
-    # rim
-    ellipse(d, (240, 680, 790, 740), fill=basket_light)
-    ellipse(d, (262, 690, 768, 730), fill=(246, 214, 178))
-    # contact shadow: the kitten's weight presses into the rim opening
-    contact = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    cd = ImageDraw.Draw(contact)
-    ellipse(cd, (360, 688, 664, 732), fill=(120, 74, 48, 130))
-    ellipse(cd, (252, 724, 778, 756), fill=(110, 66, 42, 70))
-    contact = contact.filter(ImageFilter.GaussianBlur(sc(8)))
-    img = Image.alpha_composite(img, contact)
-    d = ImageDraw.Draw(img)
-    # front paws resting ON the rim: short legs ending in rounded paws
-    for lx in (466, 530):
-        ellipse(d, (lx - 2, 648, lx + 54, 706), fill=cream_shadow)
-        ellipse(d, (lx, 644, lx + 52, 702), fill=cream)
-        ellipse(d, (lx + 32, 660, lx + 52, 700), fill=(246, 214, 180))
-        # paw resting on the rim edge, merged into the leg (no sole outline)
-        ellipse(d, (lx - 6, 684, lx + 58, 718), fill=cream)
-        ellipse(d, (lx + 30, 690, lx + 58, 716), fill=(246, 214, 180))
-        for dx in (12, 26, 40):
-            d.line([(sc(lx + dx), sc(702)), (sc(lx + dx), sc(713))],
-                   fill=(222, 182, 142), width=sc(3))
-    # pink blanket draped over the front-left rim
-    d.polygon([(sc(268), sc(706)), (sc(430), sc(706)), (sc(420), sc(812)),
-               (sc(280), sc(812))], fill=(250, 183, 195))
-    for x in range(292, 420, 26):
-        circle(d, x, 812, 13, fill=(250, 183, 195))
-    d.line([(sc(280), sc(736)), (sc(424), sc(736))], fill=(238, 150, 168), width=sc(5))
-    d.line([(sc(282), sc(778)), (sc(422), sc(778))], fill=(238, 150, 168), width=sc(5))
-    heart(d, 350, 758, 13, (255, 240, 244))
+def head():
+    cx, cy, rx, ry = 502, 432, 238, 198
+    # drop shadow onto the body
+    soft_ellipse(cx + 10, cy + 26, rx, ry, (70, 60, 40), 70, power=1.8)
+    # fluffy scalloped rim, kept subtle
+    for i in range(44):
+        a = 2.0 * math.pi * i / 44.0
+        fx = cx + rx * 0.975 * math.cos(a)
+        fy = cy + ry * 0.975 * math.sin(a)
+        ellipse(fx, fy, 10, 10, CREAM)
+    ellipse(cx, cy, rx, ry, CREAM, grad=(CREAM_HI, CREAM_LO))
+    # ginger patches, clipped to the head; two overlapping blobs
+    # so the lower edge of the big patch curves instead of ruling straight
+    clip = (cx, cy, rx, ry)
+    ellipse(415, 288, 128, 80, GINGER, clip=clip,
+            grad=((245, 180, 110), (232, 152, 78)))
+    ellipse(355, 322, 58, 44, GINGER, clip=clip)
+    ellipse(656, 322, 48, 36, GINGER, clip=clip)
+    # feather the patch's lower edge into the cream fur
+    soft_ellipse(410, 362, 115, 24, CREAM, 55, power=1.5)
+    # forehead stripes
+    for sx in (392, 420, 448):
+        capsule(sx, 268, sx + 2, 296, 3.5, GINGER_DK, alpha=180)
+    # chin shadow
+    soft_ellipse(cx, cy + 150, 150, 55, (214, 186, 145), 90, power=1.6)
+    fur_texture(cx, cy, rx, ry, 260)
 
-    # a hind paw draped over the front-right rim, leg stub first so the
-    # paw connects to the body instead of floating on the basket
-    ellipse(d, (622, 690, 670, 740), fill=cream_shadow)
-    ellipse(d, (618, 684, 666, 734), fill=cream)
-    ellipse(d, (612, 724, 672, 796), fill=cream_shadow)
-    ellipse(d, (608, 716, 668, 788), fill=cream)
-    ellipse(d, (626, 746, 652, 770), fill=pink)
-    for dx in (-15, 0, 15):
-        circle(d, 638 + dx, 738, 7, fill=pink)
 
-    # forehead stripes (short, soft, only on the ginger cap)
-    for dx, ln in [(-120, 34), (-78, 42), (-36, 46)]:
-        d.line([(sc(hx + dx), sc(hy - 160)), (sc(hx + dx * 0.94), sc(hy - 160 + ln))],
-               fill=ginger_dark, width=sc(8))
+def fur_texture(cx, cy, rx, ry, count):
+    for _ in range(count):
+        a = rng.uniform(0, 2.0 * math.pi)
+        d = math.sqrt(rng.uniform(0.05, 0.92))
+        x = cx + rx * d * math.cos(a)
+        y = cy + ry * d * math.sin(a)
+        ln = rng.uniform(5, 11)
+        ang = rng.uniform(-0.5, 0.5) + math.pi / 2.0
+        col = (226, 205, 168) if rng.random() < 0.6 else (214, 190, 150)
+        capsule(x, y, x + ln * math.cos(ang), y + ln * math.sin(ang),
+                1.1, col, alpha=rng.randint(28, 60))
 
+
+def face():
+    # brows
+    arc(415, 352, 34, 20, math.pi * 1.12, math.pi * 1.88, 3, GINGER_DK, alpha=200)
+    arc(602, 352, 34, 20, math.pi * 1.12, math.pi * 1.88, 3, GINGER_DK, alpha=200)
+    for cx in (415, 602):
+        cy = 422
+        ellipse(cx, cy, 54, 64, INK)
+        ellipse(cx, cy + 20, 40, 36, TEAL_IRIS)
+        ellipse(cx, cy + 12, 25, 31, (12, 10, 10))
+        ellipse(cx - 15, cy - 24, 15, 15, (255, 255, 255))
+        ellipse(cx + 13, cy + 18, 6, 6, (255, 255, 255))
+        ellipse(cx + 18, cy - 6, 4, 4, (255, 255, 255), alpha=220)
+        # eyelash flick on the outer corner
+        side = -1 if cx < 512 else 1
+        capsule(cx + side * 50, cy - 32, cx + side * 62, cy - 40, 3, INK)
+    # nose and open "o" mouth
+    ellipse(508, 498, 18, 10, PINK)
+    capsule(497, 498, 519, 498, 1.6, (255, 255, 255), alpha=200)
+    ellipse(508, 534, 16, 18, (122, 59, 59))
+    ellipse(508, 544, 10, 8, PINK)
     # blush
-    blush = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    bd2 = ImageDraw.Draw(blush)
-    ellipse(bd2, (hx - 195, hy + 55, hx - 105, hy + 105), fill=(255, 150, 160, 110))
-    ellipse(bd2, (hx + 105, hy + 55, hx + 195, hy + 105), fill=(255, 150, 160, 110))
-    blush = blush.filter(ImageFilter.GaussianBlur(sc(10)))
-    img = Image.alpha_composite(img, blush)
-    d = ImageDraw.Draw(img)
+    soft_ellipse(342, 502, 44, 20, PINK, 110, power=1.3)
+    soft_ellipse(676, 502, 44, 20, PINK, 110, power=1.3)
 
-    # ---- eyes: huge, glossy, looking up-right toward butterfly
-    for ex in (hx - 88, hx + 88):
-        ey = hy - 8
-        # eye white glow rim
-        ellipse(d, (ex - 46, ey - 56, ex + 46, ey + 56), fill=(70, 44, 34))
-        ellipse(d, (ex - 42, ey - 52, ex + 42, ey + 52), fill=(38, 26, 24))
-        # iris gradient feel: teal-brown lower glow
-        ellipse(d, (ex - 34, ey - 6, ex + 34, ey + 48), fill=(96, 140, 120))
-        ellipse(d, (ex - 34, ey - 6, ex + 34, ey + 48), outline=(38, 26, 24), width=sc(3))
-        circle(d, ex + 9, ey + 6, 17, fill=(20, 14, 12))  # pupil gazes up-right
-        # highlights
-        circle(d, ex - 12, ey - 26, 15, fill=(255, 255, 255))
-        circle(d, ex + 16, ey + 20, 7, fill=(255, 255, 255))
-        circle(d, ex - 22, ey + 8, 5, fill=(255, 240, 210))
-        # upper lash line + flick
-        d.arc([sc(ex - 48), sc(ey - 60), sc(ex + 48), sc(ey + 40)],
-              start=180, end=360, fill=brown, width=sc(7))
-        side = -1 if ex < hx else 1
-        d.line([(sc(ex + side * 44), sc(ey - 28)), (sc(ex + side * 60), sc(ey - 40))],
-               fill=brown, width=sc(6))
 
-    # brows: tiny soft arcs raised in wonder
-    for ex in (hx - 88, hx + 88):
-        d.arc([sc(ex - 34), sc(hy - 105), sc(ex + 34), sc(hy - 62)],
-              start=200, end=340, fill=ginger_dark, width=sc(5))
+def whiskers():
+    # drawn after the raised arm so the right set stays visible over it
+    for dy in (-8, 4, 16):
+        capsule(372, 488 + dy, 250, 478 + dy * 2, 1.8, (255, 255, 255), alpha=230)
+        capsule(648, 488 + dy, 768, 478 + dy * 2, 1.8, (255, 255, 255), alpha=230)
 
-    # ---- nose + mouth (small open wonder)
-    ellipse(d, (hx - 20, hy + 58, hx + 20, hy + 82), fill=pink_deep)
-    d.line([(sc(hx - 18), sc(hy + 68)), (sc(hx + 18), sc(hy + 68))],
-           fill=(255, 205, 215), width=sc(4))
-    # mouth: tiny o with tongue
-    ellipse(d, (hx - 17, hy + 88, hx + 17, hy + 122), fill=(140, 70, 70))
-    ellipse(d, (hx - 12, hy + 104, hx + 12, hy + 122), fill=pink)
-    # chin stays smooth; the lower-face shading already suggests the tuft
 
-    # whiskers
-    for side in (-1, 1):
-        for i, dy in enumerate((-6, 10, 26)):
-            x0 = hx + side * 120
-            y0 = hy + 66 + dy
-            x1 = hx + side * 250
-            y1 = y0 + (i - 1) * 14 - 6
-            d.line([(sc(x0), sc(y0)), (sc((x0 + x1) / 2), sc(y0 - 4)), (sc(x1), sc(y1))],
-                   fill=(255, 255, 255), width=sc(4))
-            d.line([(sc(x0), sc(y0 + 2)), (sc(x1), sc(y1 + 2))],
-                   fill=(220, 190, 170), width=sc(2))
+def bow():
+    bx, by = 652, 228
+    polygon([(bx, by), (bx - 52, by - 26), (bx - 50, by + 28)], PINK_DEEP)
+    polygon([(bx, by), (bx + 52, by - 26), (bx + 50, by + 28)], PINK_DEEP)
+    ellipse(bx, by, 15, 15, (240, 110, 145))
+    for dx, dy in ((-32, -6), (-26, 10), (32, -6), (26, 10)):
+        ellipse(bx + dx, by + dy, 4, 4, (255, 255, 255), alpha=230)
 
-    # fur texture: directional strokes on cheeks, chin, chest and torso
-    img = fur_strokes(img, hx, hy, 212, 182, (226, 182, 140), 150, length=15)
-    img = fur_strokes(img, hx, hy - 60, 200, 120, ginger_dark, 48, length=11,
-                      arc=(math.pi * 1.05, math.pi * 1.95))
-    img = fur_strokes(img, hx, hy + 120, 150, 70, (226, 182, 140), 60, length=13,
-                      arc=(math.pi * 0.1, math.pi * 0.9))
-    img = fur_strokes(img, 512, 640, 165, 125, (226, 182, 140), 120, length=14)
-    img = fur_strokes(img, 512, 640, 120, 90, (255, 255, 255), 50, length=11)
-    d = ImageDraw.Draw(img)
 
-    # ---- raised paw reaching for the butterfly (drawn last, in front)
-    # tapered arm: overlapping circles along a gentle curve
-    # arm shadow silhouette first so the raised arm lifts off the halo
-    arm_shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    asd = ImageDraw.Draw(arm_shadow)
-    for i in range(21):
-        t = i / 20
-        ax = 648 + t * 92 + math.sin(t * math.pi) * 14
-        ay = 645 - t * 225
-        circle(asd, ax + 8, ay + 10, 36 - t * 6, fill=(40, 55, 70, 100))
-    arm_shadow = arm_shadow.filter(ImageFilter.GaussianBlur(sc(8)))
-    img = Image.alpha_composite(img, arm_shadow)
-    d = ImageDraw.Draw(img)
-    for i in range(21):
-        t = i / 20
-        ax = 648 + t * 92 + math.sin(t * math.pi) * 14
-        ay = 645 - t * 225
-        ar = 34 - t * 6
-        circle(d, ax, ay, ar, fill=cream)
-    # shaded underside of the arm plus a ginger patch near the shoulder
-    for i in range(21):
-        t = i / 20
-        ax = 648 + t * 92 + math.sin(t * math.pi) * 14
-        ay = 645 - t * 225
-        ar = 34 - t * 6
-        circle(d, ax + ar * 0.45, ay + 4, ar * 0.55, fill=(246, 214, 180))
-    # soft ginger shoulder blend, low alpha so it reads as fur pattern
-    shoulder = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    sh2 = ImageDraw.Draw(shoulder)
-    ellipse(sh2, (640, 600, 700, 660), fill=ginger + (110,))
-    shoulder = shoulder.filter(ImageFilter.GaussianBlur(sc(10)))
-    img = Image.alpha_composite(img, shoulder)
-    d = ImageDraw.Draw(img)
-    # paw with pads facing the viewer
-    circle(d, 744, 398, 37, fill=cream)
-    ellipse(d, (724, 384, 764, 416), fill=pink)
-    for dx in (-24, 0, 24):
-        circle(d, 744 + dx, 372, 10, fill=pink)
-    # toe separations
-    for dx in (-12, 12):
-        d.line([(sc(744 + dx), sc(366)), (sc(744 + dx), sc(382))],
-               fill=cream_shadow, width=sc(3))
+def raised_arm():
+    # shade pass, then the arm, then paw with toe beans;
+    # the arm runs down behind the basket rim so no cap shows
+    capsule(642, 705, 752, 402, 33, (196, 168, 130), alpha=120)
+    capsule(636, 700, 746, 396, 30, CREAM)
+    capsule(652, 660, 748, 410, 12, CREAM_HI, alpha=160)
+    ellipse(754, 378, 44, 44, CREAM_HI)
+    ellipse(754, 390, 17, 14, PINK)
+    for dx in (-24, -8, 8, 24):
+        ellipse(754 + dx, 362, 7, 7, PINK)
 
-    # ---- pink bow on the right ear
-    bowx, bowy = 655, 235
-    d.polygon([(sc(bowx), sc(bowy)), (sc(bowx - 44), sc(bowy - 24)),
-               (sc(bowx - 44), sc(bowy + 24))], fill=pink_deep)
-    d.polygon([(sc(bowx), sc(bowy)), (sc(bowx + 44), sc(bowy - 24)),
-               (sc(bowx + 44), sc(bowy + 24))], fill=pink_deep)
-    circle(d, bowx, bowy, 13, fill=(255, 130, 155))
-    circle(d, bowx - 26, bowy - 6, 5, fill=(255, 200, 212))
-    circle(d, bowx + 26, bowy - 6, 5, fill=(255, 200, 212))
 
-    # ---- butterfly above the raised paw
-    bx, by = 805, 295
-    wing = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    wd = ImageDraw.Draw(wing)
-    ellipse(wd, (bx - 58, by - 42, bx - 4, by + 6), fill=(255, 170, 200, 235))
-    ellipse(wd, (bx + 4, by - 42, bx + 58, by + 6), fill=(255, 170, 200, 235))
-    ellipse(wd, (bx - 44, by + 2, bx - 4, by + 38), fill=(255, 205, 225, 235))
-    ellipse(wd, (bx + 4, by + 2, bx + 44, by + 38), fill=(255, 205, 225, 235))
-    circle(wd, bx - 30, by - 18, 8, fill=(255, 255, 255, 220))
-    circle(wd, bx + 30, by - 18, 8, fill=(255, 255, 255, 220))
-    img = Image.alpha_composite(img, wing)
-    d = ImageDraw.Draw(img)
-    ellipse(d, (bx - 7, by - 26, bx + 7, by + 30), fill=brown)
-    circle(d, bx, by - 30, 9, fill=brown)
-    d.line([(sc(bx - 3), sc(by - 36)), (sc(bx - 20), sc(by - 56))], fill=brown, width=sc(3))
-    d.line([(sc(bx + 3), sc(by - 36)), (sc(bx + 20), sc(by - 56))], fill=brown, width=sc(3))
-    circle(d, bx - 21, by - 57, 4, fill=pink_deep)
-    circle(d, bx + 21, by - 57, 4, fill=pink_deep)
-    # dotted flight trail from paw to butterfly
-    for i in range(6):
-        t = i / 6
-        x = 765 + t * 28
-        y = 375 - t * 55 + math.sin(t * 9) * 8
-        circle(d, x, y, 4 - t * 1.5, fill=(255, 190, 170))
+def torso():
+    ellipse(505, 648, 195, 155, CREAM, grad=(CREAM, CREAM_LO))
+    ellipse(405, 640, 70, 95, GINGER, clip=(505, 648, 195, 155), alpha=200)
+    soft_ellipse(505, 720, 150, 60, (210, 180, 140), 80, power=1.6)
+    fur_texture(505, 640, 170, 130, 120)
 
-    # ---- yarn ball bottom-left
-    yx, yy = 210, 830
-    circle(d, yx, yy, 62, fill=(240, 130, 150))
-    for k in range(7):
-        off = -42 + k * 14
-        d.arc([sc(yx - 60), sc(yy - 60 + abs(off) * 0.4), sc(yx + 60), sc(yy + 60 - abs(off) * 0.4)],
-              start=200 + k * 8, end=340 - k * 8, fill=(200, 82, 108), width=sc(5))
-        d.arc([sc(yx - 58), sc(yy - 58), sc(yx + 58), sc(yy + 58)],
-              start=20 + k * 22, end=140 + k * 22, fill=(210, 95, 120), width=sc(4))
-    ellipse(d, (yx - 30, yy - 42, yx - 4, yy - 22), fill=(252, 175, 188))
-    # loose string curling toward basket
-    pts = [(yx + 40 + i * 9, yy + 34 + math.sin(i * 0.9) * 12) for i in range(14)]
-    d.line([(sc(x), sc(y)) for x, y in pts], fill=(240, 130, 150), width=sc(5))
 
-    # ---- floating hearts + sparkles
-    deco = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    dd = ImageDraw.Draw(deco)
-    heart(dd, 180, 300, 26, (255, 140, 165, 200))
-    heart(dd, 845, 520, 20, (255, 140, 165, 180))
-    heart(dd, 140, 520, 16, (255, 170, 185, 170))
-    sparkle(dd, 250, 170, 18, (255, 215, 120, 220))
-    sparkle(dd, 880, 240, 15, (255, 215, 120, 210))
-    sparkle(dd, 800, 620, 13, (255, 230, 160, 200))
-    img = Image.alpha_composite(img, deco)
+def basket():
+    # body: trapezoid with a woven pattern
+    polygon([(252, 706), (772, 706), (742, 888), (288, 888)], BASKET)
+    # vertical shading bands
+    for i in range(14):
+        x = 285 + i * 34
+        capsule(x, 712, x - 6, 884, 7, BASKET_LT, alpha=70)
+    # horizontal weave rows, clipped to the trapezoid's slanted sides
+    def side_x(y):
+        t = (y - 706) / 182.0
+        return 252 + 36 * t + 4, 772 - 30 * t - 4
+    for row in range(6):
+        y = 736 + row * 27
+        xl, xr = side_x(y)
+        capsule(xl, y, xr, y, 3, BASKET_DK, alpha=150)
+        off = 17 if row % 2 else 0
+        for i in range(13):
+            x = 292 + off + i * 36
+            if xl + 6 < x < xr - 6:
+                capsule(x, y - 9, x, y + 9, 3.5, BASKET_DK, alpha=130)
+    # bottom shade
+    soft_ellipse(512, 890, 240, 40, (90, 58, 28), 110, power=1.5)
+    # rim
+    ellipse(512, 706, 268, 40, (222, 178, 118))
+    ellipse(512, 700, 252, 32, (236, 196, 140))
+    ellipse(512, 698, 230, 24, (214, 168, 108))
 
-    # warm vignette
-    vig = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    vd = ImageDraw.Draw(vig)
-    ellipse(vd, (-220, -220, 1244, 1244), outline=(180, 100, 70, 70), width=sc(160))
-    vig = vig.filter(ImageFilter.GaussianBlur(sc(80)))
-    img = Image.alpha_composite(img, vig)
 
-    img = img.convert("RGB").resize((1024, 1024), Image.LANCZOS)
-    return img
+def front_paws():
+    for cx in (488, 562):
+        ellipse(cx, 702, 42, 26, CREAM_HI)
+        ellipse(cx, 692, 30, 14, (255, 252, 244))
+        for dx in (-14, 0, 14):
+            capsule(cx + dx, 706, cx + dx, 720, 2, (190, 165, 130))
+    # paw dangling over the front of the basket, with its leg stub
+    capsule(640, 700, 644, 726, 20, CREAM_HI)
+    ellipse(644, 750, 36, 50, CREAM_HI)
+    ellipse(644, 762, 14, 12, PINK)
+    for dx in (-14, 0, 14):
+        ellipse(644 + dx, 742, 6, 6, PINK)
+
+
+def blanket():
+    polygon([(268, 706), (436, 706), (430, 812), (274, 812)], PINK_SOFT)
+    for i in range(7):  # scalloped hem
+        ellipse(286 + i * 22, 812, 12, 12, PINK_SOFT)
+    capsule(274, 748, 432, 748, 2.5, PINK_DEEP, alpha=140)
+    capsule(276, 778, 430, 778, 2.5, PINK_DEEP, alpha=140)
+    heart(352, 762, 13, (255, 255, 255))
+
+
+def yarn():
+    cx, cy = 205, 838
+    ellipse(cx + 6, cy + 10, 62, 62, (120, 60, 70), alpha=90)
+    ellipse(cx, cy, 62, 62, PINK_DEEP, grad=((244, 150, 168), (222, 104, 132)))
+    for a0, a1 in ((0.3, 2.4), (2.8, 4.6), (5.0, 6.6)):
+        arc(cx, cy, 52, 52, a0, a1, 3, (196, 84, 110), alpha=150)
+    for a0, a1 in ((1.2, 3.4), (4.0, 5.8), (6.0, 7.6)):
+        arc(cx, cy, 36, 36, a0, a1, 3, (196, 84, 110), alpha=140)
+    arc(cx - 6, cy + 4, 20, 20, 0.4, 3.2, 2.5, (196, 84, 110), alpha=130)
+    arc(cx + 4, cy - 2, 58, 44, 3.4, 5.2, 2.5, (250, 175, 190), alpha=150)
+    ellipse(cx - 22, cy - 26, 12, 9, (255, 255, 255), alpha=170)
+    # loose string wiggling toward the basket
+    pts = [(262, 872), (288, 858), (306, 876), (326, 856), (348, 870), (368, 860)]
+    polyline(pts, 3, PINK_DEEP)
+
+
+def butterfly():
+    bx, by = 822, 278
+    ellipse(bx - 30, by - 16, 30, 24, PINK_SOFT)
+    ellipse(bx + 30, by - 16, 30, 24, PINK_SOFT)
+    ellipse(bx - 24, by + 18, 22, 18, PINK_SOFT)
+    ellipse(bx + 24, by + 18, 22, 18, PINK_SOFT)
+    ellipse(bx - 30, by - 16, 8, 8, (255, 255, 255), alpha=220)
+    ellipse(bx + 30, by - 16, 8, 8, (255, 255, 255), alpha=220)
+    ellipse(bx, by + 2, 8, 26, (74, 48, 34))
+    ellipse(bx, by - 24, 9, 9, (74, 48, 34))
+    capsule(bx - 4, by - 30, bx - 20, by - 48, 2, (74, 48, 34))
+    capsule(bx + 4, by - 30, bx + 20, by - 48, 2, (74, 48, 34))
+    ellipse(bx - 21, by - 50, 4, 4, PINK_DEEP)
+    ellipse(bx + 21, by - 50, 4, 4, PINK_DEEP)
+    # dotted trail toward the paw
+    for i, (dx, dy) in enumerate(((-38, 52), (-52, 72), (-64, 94))):
+        ellipse(bx + dx, by + dy, 3.5 - i * 0.5, 3.5 - i * 0.5, PINK_SOFT, alpha=200)
+
+
+def decorations():
+    heart(176, 298, 26, PINK_SOFT, alpha=235)
+    heart(140, 520, 15, PINK_SOFT, alpha=220)
+    heart(842, 520, 17, PINK_SOFT, alpha=220)
+    sparkle(256, 164, 17, (250, 214, 120))
+    sparkle(888, 232, 15, (250, 214, 120))
+    sparkle(802, 618, 13, (250, 214, 120))
+
+
+def vignette():
+    for cx, cy in ((0, 0), (1024, 0), (0, 1024), (1024, 1024)):
+        soft_ellipse(cx, cy, 560, 560, (18, 30, 38), 120, power=1.3)
+
+
+# ---------------------------------------------------------------- output
+
+def downscale():
+    out = bytearray(1024 * 1024 * 3)
+    src = buf
+    for y in range(1024):
+        r0 = (2 * y) * W * 3
+        r1 = (2 * y + 1) * W * 3
+        o = y * 1024 * 3
+        for x in range(1024):
+            i0 = r0 + x * 6
+            i1 = r1 + x * 6
+            out[o] = (src[i0] + src[i0 + 3] + src[i1] + src[i1 + 3] + 2) // 4
+            out[o + 1] = (src[i0 + 1] + src[i0 + 4] + src[i1 + 1] + src[i1 + 4] + 2) // 4
+            out[o + 2] = (src[i0 + 2] + src[i0 + 5] + src[i1 + 2] + src[i1 + 5] + 2) // 4
+            o += 3
+    return out
+
+
+def _chunk(tag, data):
+    return (struct.pack(">I", len(data)) + tag + data
+            + struct.pack(">I", binascii.crc32(tag + data) & 0xFFFFFFFF))
+
+
+def write_png(path, w, h, pixels):
+    raw = bytearray()
+    stride = w * 3
+    for y in range(h):
+        raw.append(0)
+        raw += pixels[y * stride:(y + 1) * stride]
+    png = b"\x89PNG\r\n\x1a\n"
+    png += _chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+    png += _chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+    png += _chunk(b"IEND", b"")
+    with open(path, "wb") as fh:
+        fh.write(png)
+    return len(png)
 
 
 def main():
-    img = draw()
-    out = "/output/entry.png"
+    background()
+    tail()
+    torso()
+    ears()
+    head()
+    face()
+    raised_arm()
+    whiskers()
+    bow()
+    basket()
+    blanket()
+    front_paws()
+    yarn()
+    butterfly()
+    decorations()
+    vignette()
+
+    pixels = downscale()
+    out_path = "/output/entry.png"
     try:
         os.makedirs("/output", exist_ok=True)
-        img.save(out, "PNG", optimize=True)
+        size = write_png(out_path, 1024, 1024, pixels)
     except OSError:
-        out = "entry.png"
-        img.save(out, "PNG", optimize=True)
-    # also keep a copy next to the script for local judging
-    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "entry.png")
-    img.save(here, "PNG", optimize=True)
-    print(f"wrote {out} and {here}: {img.size[0]}x{img.size[1]}")
+        out_path = "./entry.png"
+        size = write_png(out_path, 1024, 1024, pixels)
+    print("wrote %s (%d bytes)" % (out_path, size))
 
 
 if __name__ == "__main__":
